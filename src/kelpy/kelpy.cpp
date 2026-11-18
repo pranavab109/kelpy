@@ -5049,12 +5049,8 @@ namespace nn {
     }
 }
 
-std::vector<Slice> parse_slices(
-    const py::object& key,
-    const std::vector<size_t>& shape
-) {
+std::vector<Slice> parse_slices(const py::object& key, const std::vector<size_t>& shape) {
     const size_t rank = shape.size();
-
     std::vector<Slice> slices(rank, Slice{0, 0, 1});
 
     for (size_t d = 0; d < rank; ++d) {
@@ -5065,7 +5061,8 @@ std::vector<Slice> parse_slices(
 
     if (py::isinstance<py::tuple>(key)) {
         indices = py::cast<py::tuple>(key);
-    } else {
+    }
+    else {
         indices = py::make_tuple(key);
     }
 
@@ -5077,32 +5074,22 @@ std::vector<Slice> parse_slices(
         py::handle item = indices[d];
 
         if (!py::isinstance<py::slice>(item)) {
-            throw py::type_error(
-                "Integer indexing is not supported yet"
-            );
+            throw py::type_error("Integer indexing is not supported yet");
         }
 
         py::slice s = py::reinterpret_borrow<py::slice>(item);
 
-        py::tuple normalized = s.attr("indices")(
-            py::int_(shape[d])
-        );
+        py::tuple normalized = s.attr("indices")(py::int_(shape[d]));
 
         ssize_t start = normalized[0].cast<ssize_t>();
         ssize_t stop  = normalized[1].cast<ssize_t>();
         ssize_t step  = normalized[2].cast<ssize_t>();
 
         if (step <= 0) {
-            throw py::value_error(
-                "Only positive slice steps are supported"
-            );
+            throw py::value_error("Only positive slice steps are supported");
         }
 
-        slices[d] = {
-            static_cast<size_t>(start),
-            static_cast<size_t>(stop),
-            static_cast<size_t>(step)
-        };
+        slices[d] = {static_cast<size_t>(start), static_cast<size_t>(stop), static_cast<size_t>(step)};
     }
 
     return slices;
