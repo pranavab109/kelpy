@@ -1,22 +1,7 @@
 
 cmake_minimum_required(VERSION 3.22)
-project(kelpy VERSION 0.1.1 LANGUAGES CXX)
+project(kelpy LANGUAGES CXX)
 
-# SME GEMM (Apple M4/M5 and later, arm64 only).  Off-device CI can use -DKELPY_SME_STUB=ON to
-# build the same driver against plain C++ stand-ins for the two assembly kernels.
-option(KELPY_SME_STUB "Build the SME GEMM driver with C++ stand-in kernels (testing only)" OFF)
-set(KELPY_SME_ENABLED OFF)
-if(APPLE AND NOT KELPY_SME_STUB)
-    # the .s files are arm64-only: skip them if a universal2/x86_64 slice is requested
-    set(_archs "${CMAKE_OSX_ARCHITECTURES}")
-    if(_archs STREQUAL "" AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-        set(_archs "arm64")
-    endif()
-    if(_archs STREQUAL "arm64")
-        enable_language(ASM)
-        set(KELPY_SME_ENABLED ON)
-    endif()
-endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +10,42 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PYBIND11_FINDPYTHON ON)
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
+
+# SME GEMM (Apple M4/M5 and later, arm64 only).
+#   -DKELPY_SME=AUTO (default)  use it when building for Apple arm64 with an assembler that knows SME
+#   -DKELPY_SME=ON              same, but fail the configure if it cannot be used
+#   -DKELPY_SME=OFF             never build it
+#   -DKELPY_SME_STUB=ON         off-device CI: the same driver on plain C++ stand-in kernels
+# At run time the extension still checks the CPU (sysctl) and falls back to the C++ kernels.
+set(KELPY_SME "AUTO" CACHE STRING "Build the Apple SME GEMM path: AUTO, ON or OFF")
+set_property(CACHE KELPY_SME PROPERTY STRINGS AUTO ON OFF)
+option(KELPY_SME_STUB "Build the SME GEMM driver with C++ stand-in kernels (testing only)" OFF)
+set(KELPY_SME_ENABLED OFF)
+if(APPLE AND NOT KELPY_SME_STUB AND NOT KELPY_SME STREQUAL "OFF")
+    # the .s files are arm64-only: skip them for x86_64 / universal2 builds
+    set(_archs "${CMAKE_OSX_ARCHITECTURES}")
+    if(_archs STREQUAL "" AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set(_archs "arm64")
+    endif()
+    if(_archs STREQUAL "arm64")
+        enable_language(ASM)
+        # does this toolchain assemble SME?  (Xcode 16 / clang 16 or newer)
+        execute_process(
+            COMMAND ${CMAKE_CXX_COMPILER} -arch arm64 -march=armv9.2-a+sme2 -c -x assembler
+                    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/sme_probe.s -o ${CMAKE_BINARY_DIR}/sme_probe.o
+            RESULT_VARIABLE _sme_probe_rc OUTPUT_QUIET ERROR_QUIET)
+        if(_sme_probe_rc EQUAL 0)
+            set(KELPY_SME_ENABLED ON)
+        elseif(KELPY_SME STREQUAL "ON")
+            message(FATAL_ERROR "KELPY_SME=ON but this compiler cannot assemble SME (need Xcode 16+)")
+        else()
+            message(WARNING "kelpy: compiler cannot assemble SME - building without the SME GEMM path")
+        endif()
+    elseif(KELPY_SME STREQUAL "ON")
+        message(FATAL_ERROR "KELPY_SME=ON needs an arm64-only build (CMAKE_OSX_ARCHITECTURES=arm64)")
+    endif()
+endif()
+message(STATUS "kelpy: SME GEMM path: ${KELPY_SME_ENABLED}  (stub: ${KELPY_SME_STUB})")
 
 # Find Homebrew OpenMP on macOS
 if(APPLE)

@@ -4,14 +4,29 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "kelpy"
-version = "0.1.0"
+version = "0.3.0"
 description = "High-performance C++ tensor library with OpenMP and pybind11"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [] # Compiled module is completely standalone at runtime
+
+[project.optional-dependencies]
+test = ["pytest", "numpy"]
 
 [tool.scikit-build]
 # Keeps configuration strictly declarative
 cmake.version = ">=3.22"
 ninja.version = ">=1.11"
 
+
+# Make sure the SME sources always ship in the sdist (they are also picked up from git).
+sdist.include = [
+    "src/kelpy/sme_gemm.hpp",
+    "src/kelpy/sme/*.s",
+    "cmake/sme_probe.s",
+    "tests/*.py",
+    "CHANGELOG.md",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

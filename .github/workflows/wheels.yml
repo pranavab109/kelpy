@@ -14,7 +14,8 @@ jobs:
 
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macos-15: arm64 runner with Xcode 16, whose assembler understands SME
+        os: [ubuntu-latest, windows-latest, macos-15]
 
     steps:
       - uses: actions/checkout@v4
@@ -83,7 +84,7 @@ jobs:
           restore-keys: |
             cibw-${{ runner.os }}-
 
-            # Set up the MSVC environment needed by clang-cl
+      # Set up the MSVC environment needed by clang-cl
       - name: Set up MSVC environment
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
@@ -121,9 +122,12 @@ jobs:
       - name: Build wheels via cibuildwheel
         uses: pypa/cibuildwheel@v4.3.5
         env:
+          # KELPY_SME=ON: fail the build instead of silently shipping an arm64 wheel without the
+          # SME GEMM path if the toolchain cannot assemble it (macOS wheels here are arm64 only)
           CIBW_ENVIRONMENT_MACOS: >
             MACOSX_DEPLOYMENT_TARGET=11.0
             CMAKE_OSX_DEPLOYMENT_TARGET=11.0
+            CMAKE_ARGS="-DKELPY_SME=ON"
           CIBW_ARCHS_WINDOWS: AMD64
           CMAKE_GENERATOR: Ninja
 
@@ -136,8 +140,25 @@ jobs:
 
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
 
+          # test every built wheel after it is repaired and installed.  GitHub's macOS runners
+          # have no SME, so there this exercises the run-time fallback to the C++ kernels.
+          CIBW_TEST_REQUIRES: pytest numpy
+          CIBW_TEST_COMMAND: python -m pytest {project}/tests -q -p no:cacheprovider
+
       # Upload generated wheels
       - uses: actions/upload-artifact@v4
         with:
           name: cibuildwheel-wheels-${{ matrix.os }}-${{ strategy.job-index }}
           path: ./wheelhouse/*.whl
+
+  build_sdist:
+    name: Build source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        run: pipx run build --sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz

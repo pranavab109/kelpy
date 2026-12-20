@@ -1,0 +1,35 @@
+# Build + test on every push / PR.  The Linux jobs use gcc and also build the SME driver against
+# plain C++ stand-in kernels (-DKELPY_SME_STUB=ON), which exercises all of the SME code paths
+# except the two assembly files.  The macOS job assembles the real SME kernels; GitHub's macOS
+# runners are M1/M2 (no SME), so there the run-time check must fall back cleanly.
+name: ci
+on: [push, pull_request]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        sme_stub: ["OFF", "ON"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y libomp-dev
+      - run: pip install scikit-build-core pybind11 numpy pytest
+      - run: >
+          pip install --no-build-isolation -v .
+          -C cmake.args="-DKELPY_SME_STUB=${{ matrix.sme_stub }}"
+      - run: python -m pytest tests -q
+
+  macos-arm64:
+    runs-on: macos-15            # Xcode 16: the assembler knows SME
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: brew install libomp
+      - run: pip install scikit-build-core pybind11 numpy pytest
+      - run: pip install --no-build-isolation -v . -C cmake.args="-DKELPY_SME=ON"
+      - run: python -c "import kelpy; print('SME available on this runner:', kelpy.sme_available())"
+      - run: python -m pytest tests -q
