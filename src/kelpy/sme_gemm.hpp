@@ -12,6 +12,8 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <new>
 #include <chrono>
 #include <map>
 #include <cstdint>
@@ -91,8 +93,13 @@ inline bool hw_has_sme() {
     return false;
 #endif
 }
+// KELPY_SME=0 in the environment turns the SME path off.
+inline bool env_says_off() {
+    const char* v = std::getenv("KELPY_SME");
+    return v && v[0] == '0';
+}
 inline bool& enabled_flag() {
-    static bool e = hw_has_sme() && !(std::getenv("KELPY_SME") && std::getenv("KELPY_SME")[0] == '0');
+    static bool e = hw_has_sme() && !env_says_off();
     return e;
 }
 inline bool available() { return enabled_flag(); }
@@ -142,7 +149,28 @@ inline void pack_rows_t(const float* A, long lda, int m, int k, int R, int kpad,
     }
 }
 
+// pack_cols with a compile-time panel width: the full-panel copies become fixed-size (inlined,
+// vector) moves instead of a memcpy call each -- for small matrices the call overhead alone was
+// a large part of the packing time.
+template <int R>
+inline void pack_cols_fixed(const float* B, long ldb, int k, int n, int kpad, float* dst) {
+    const int np = (n + R - 1) / R, nfull = n / R, nr = n - nfull * R;
+    for (int kk = 0; kk < k; ++kk) {
+        const float* s = B + (long)kk * ldb;
+        float* o = dst + (long)kk * R;
+        for (int p = 0; p < nfull; ++p, o += (long)kpad * R) std::memcpy(o, s + (long)p * R, R * sizeof(float));
+        if (nr > 0) {
+            std::memcpy(o, s + (long)nfull * R, (size_t)nr * sizeof(float));
+            std::memset(o + nr, 0, (size_t)(R - nr) * sizeof(float));
+        }
+    }
+    for (int p = 0; p < np; ++p)
+        for (int kk = k; kk < kpad; ++kk) std::memset(dst + (long)p * kpad * R + (long)kk * R, 0, R * sizeof(float));
+}
+
 inline void pack_cols(const float* B, long ldb, int k, int n, int R, int kpad, float* dst) {
+    if (R == MR) return pack_cols_fixed<MR>(B, ldb, k, n, kpad, dst);
+    if (R == NR) return pack_cols_fixed<NR>(B, ldb, k, n, kpad, dst);
     const int np = (n + R - 1) / R;
     for (int kk = 0; kk < k; ++kk) {
         const float* s = B + (long)kk * ldb;
@@ -158,16 +186,22 @@ inline void pack_cols(const float* B, long ldb, int k, int n, int R, int kpad, f
 }
 
 // ---- per-thread workspace ----------------------------------------------------------------
+// 64-byte aligned, grow-only buffer.  Portable: over-allocate with malloc and align by hand
+// (posix_memalign does not exist on Windows).
 struct Buf {
-    float* p = nullptr; size_t cap = 0;
-    ~Buf() { std::free(p); }
+    void* raw = nullptr; float* p = nullptr; size_t cap = 0;
+    Buf() = default;
+    Buf(const Buf&) = delete;
+    Buf& operator=(const Buf&) = delete;
+    ~Buf() { std::free(raw); }
     float* get(size_t n) {
         if (n > cap) {
-            std::free(p); p = nullptr;
-            void* q = nullptr;
-            const size_t bytes = (size_t)round_up((long)(n * sizeof(float)), 64);
-            if (posix_memalign(&q, 64, bytes) != 0) throw std::bad_alloc();
-            p = (float*)q; cap = n;
+            std::free(raw); raw = nullptr; p = nullptr; cap = 0;
+            const size_t bytes = n * sizeof(float) + 64;
+            raw = std::malloc(bytes);
+            if (!raw) throw std::bad_alloc();
+            p = reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(raw) + 63) & ~std::uintptr_t(63));
+            cap = n;
         }
         return p;
     }

@@ -82,6 +82,11 @@ endif()
 # Compiler optimizations
 if(MSVC)
     target_compile_options(kelpy PRIVATE /O2 /fp:fast)
+    target_compile_definitions(kelpy PRIVATE _CRT_SECURE_NO_WARNINGS)   # std::getenv
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # clang-cl: /fp:fast also assumes no infinities; keep -inf attention masks working
+        target_compile_options(kelpy PRIVATE -clang:-fno-finite-math-only)
+    endif()
 else()
     # -fno-finite-math-only: attention masks use -inf, which plain -ffast-math lets the compiler
     # assume never occurs
@@ -94,16 +99,21 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     # LLVM installation directory
     set(LLVM_ROOT "$ENV{LLVM_ROOT}")
 
-    if(NOT EXISTS "${LLVM_ROOT}/lib/clang/20/include/omp.h")
-        message(FATAL_ERROR "LLVM OpenMP header not found")
+    # clang's resource directory is versioned (lib/clang/<major>/include): do not hard-code it
+    file(GLOB _omp_headers "${LLVM_ROOT}/lib/clang/*/include/omp.h")
+    if(NOT _omp_headers)
+        message(FATAL_ERROR "LLVM OpenMP header not found under ${LLVM_ROOT}/lib/clang/*/include")
     endif()
+    list(SORT _omp_headers COMPARE NATURAL ORDER DESCENDING)
+    list(GET _omp_headers 0 _omp_header)
+    get_filename_component(_omp_include_dir "${_omp_header}" DIRECTORY)
 
     if(NOT EXISTS "${LLVM_ROOT}/lib/libomp.lib")
         message(FATAL_ERROR "LLVM OpenMP library not found")
     endif()
 
     target_include_directories(kelpy PRIVATE
-        "${LLVM_ROOT}/lib/clang/20/include"
+        "${_omp_include_dir}"
     )
 
     # Enable OpenMP with clang-cl

@@ -15,7 +15,9 @@ jobs:
     strategy:
       matrix:
         # macos-15: arm64 runner with Xcode 16, whose assembler understands SME
-        os: [ubuntu-latest, windows-latest, macos-15]
+        # windows-2022 (VS 2022) on purpose: the newer windows-latest image ships an MSVC STL that
+        # insists on Clang 22+, while the LLVM installed below is 20.x
+        os: [ubuntu-latest, windows-2022, macos-15]
 
     steps:
       - uses: actions/checkout@v4
@@ -86,14 +88,14 @@ jobs:
 
       # Set up the MSVC environment needed by clang-cl
       - name: Set up MSVC environment
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
       # Install LLVM and its OpenMP runtime
       - name: Install LLVM on Windows
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install llvm --yes --no-progress
@@ -102,7 +104,7 @@ jobs:
           "LLVM_ROOT=C:/Program Files/LLVM" >> $env:GITHUB_ENV
 
       - name: Check LLVM installation
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Write-Host "LLVM_ROOT=$env:LLVM_ROOT"
