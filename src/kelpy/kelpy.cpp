@@ -19,6 +19,7 @@
 #include <numeric>
 #include <cstdlib>
 #include <iostream>
+#include "sme_gemm.hpp"
 
 namespace py = pybind11;
 
@@ -514,11 +515,11 @@ private:
             throw std::invalid_argument("Invalid dimensions for multiplication");
         }
         constexpr int BS = 64;
-        #pragma omp parallel for collapse(2) schedule(static)
+        #pragma omp parallel for schedule(static)
         for (size_t ii = 0; ii < a_cols; ii += BS) {
-            size_t i_end = std::min(ii + BS, a_cols);
             for (size_t kk = 0; kk < a_rows; kk += BS) {
                 size_t k_end = std::min(kk + BS, a_rows);
+            size_t i_end = std::min(ii + BS, a_cols);
                 for (size_t jj = 0; jj < b_cols; jj += BS) {
                     size_t j_end = std::min(jj + BS, b_cols);
                     for (int i = ii; i < i_end; ++i) {
@@ -548,9 +549,9 @@ private:
         constexpr int BS = 64;
         #pragma omp parallel for collapse(2) schedule(static)
         for (size_t ii = 0; ii < a_rows; ii += BS) {
-            size_t i_end = std::min(ii + BS, a_rows);
             for (size_t jj = 0; jj < b_rows; jj += BS) {
                 size_t j_end = std::min(jj + BS, b_rows);
+            size_t i_end = std::min(ii + BS, a_rows);
                 for (size_t kk = 0; kk < a_cols; kk += BS) {
                     size_t k_end = std::min(kk + BS, a_cols);
                     for (int i = ii; i < i_end; ++i) {
@@ -581,9 +582,9 @@ private:
         constexpr int BS = 64;
         #pragma omp parallel for collapse(2) schedule(static)
         for (size_t ii = 0; ii < a_rows; ii += BS) {
-            size_t i_end = std::min(ii + BS, a_rows);
             for (size_t jj = 0; jj < b_rows; jj += BS) {
                 size_t j_end = std::min(jj + BS, b_rows);
+            size_t i_end = std::min(ii + BS, a_rows);
                 for (size_t kk = 0; kk < a_cols; kk += BS) {
                     size_t k_end = std::min(kk + BS, a_cols);
                     for (int i = ii; i < i_end; ++i) {
@@ -614,9 +615,9 @@ private:
         constexpr int BS = 64;
         #pragma omp parallel for collapse(2) schedule(static)
         for (size_t ii = 0; ii < a_rows; ii += BS) {
-            size_t i_end = std::min(ii + BS, a_rows);
             for (size_t jj = 0; jj < b_rows; jj += BS) {
                 size_t j_end = std::min(jj + BS, b_rows);
+            size_t i_end = std::min(ii + BS, a_rows);
                 for (size_t kk = 0; kk < a_cols; kk += BS) {
                     size_t k_end = std::min(kk + BS, a_cols);
                     for (int i = ii; i < i_end; ++i) {
@@ -731,9 +732,9 @@ private:
         constexpr int BS = 64;
         #pragma omp parallel for collapse(2) schedule(static)
         for (size_t ii = 0; ii < 128; ii += BS) {
-            size_t i_end = std::min(ii + BS, (size_t)128);
             for (size_t jj = 0; jj < 784; jj += BS) {
                 size_t j_end = std::min(jj + BS, (size_t)784);
+            size_t i_end = std::min(ii + BS, (size_t)128);
                 for (size_t kk = 0; kk < 256; kk += BS) {
                     size_t k_end = std::min(kk + BS, (size_t)256);
                     for (int i = ii; i < i_end; ++i) {
@@ -1305,12 +1306,94 @@ private:
         }
     }
 
+    // ---- SME GEMM hooks -------------------------------------------------------------------
+    // How a logical (rows x cols) matrix sits in memory, from its last two strides:
+    //   t == false: element (i,j) at [i*ld + j]    t == true: element (i,j) at [j*ld + i]
+    struct MatLayout { bool ok = false; bool t = false; long ld = 0; };
+    static MatLayout mat_layout(size_t rows, size_t cols, size_t rs, size_t cs) {
+        if (cs == 1 && rs >= cols) return {true, false, static_cast<long>(rs)};
+        if (rs == 1 && cs >= rows) return {true, true, static_cast<long>(cs)};
+        return {};
+    }
+
+    // Visit every leading (batch) index of three tensors that share batch dims.
+    template <class F>
+    static void for_each_batch(const TensorImp& a, const TensorImp& b, const TensorImp& c, F&& f) {
+        const int nb = static_cast<int>(c.shape.size()) - 2;
+        size_t total = 1;
+        for (int d = 0; d < nb; ++d) total *= c.shape[d];
+        std::vector<size_t> coord(nb, 0);
+        for (size_t t = 0; t < total; ++t) {
+            size_t oa = a.offset, ob = b.offset, oc = c.offset;
+            for (int d = 0; d < nb; ++d) { oa += coord[d] * a.strides[d]; ob += coord[d] * b.strides[d]; oc += coord[d] * c.strides[d]; }
+            f(oa, ob, oc);
+            for (int d = nb - 1; d >= 0; --d) { if (++coord[d] < c.shape[d]) break; coord[d] = 0; }
+        }
+    }
+
+    // out = a @ b through SME.  Returns false (and does nothing) when it does not apply.
+    static bool sme_forward(const TensorImp& a, const TensorImp& b, TensorImp& out) {
+        if (!kelpy_sme::available()) return false;
+        const size_t nd = a.shape.size();
+        const size_t M = a.shape[nd - 2], K = a.shape[nd - 1], N = b.shape[nd - 1];
+        if (out.length == 0 || !kelpy_sme::worthwhile(M, N, K)) return false;
+        const MatLayout la = mat_layout(M, K, a.strides[nd - 2], a.strides[nd - 1]);
+        const MatLayout lb = mat_layout(K, N, b.strides[nd - 2], b.strides[nd - 1]);
+        const MatLayout lc = mat_layout(M, N, out.strides[nd - 2], out.strides[nd - 1]);
+        if (!la.ok || !lb.ok || !lc.ok || lc.t) return false;
+        const float* A = a.storage->data.data();
+        const float* B = b.storage->data.data();
+        float* C = out.storage->data.data();
+        for_each_batch(a, b, out, [&](size_t oa, size_t ob, size_t oc) {
+            kelpy_sme::sgemm(la.t, lb.t, (int)M, (int)N, (int)K, A + oa, la.ld, B + ob, lb.ld, C + oc, lc.ld, false);
+        });
+        return true;
+    }
+
+    // dP1 += G @ P2^T   (G = n->grad, M x N;  P2 = K x N;  dP1 = M x K)
+    static bool sme_backward_p1(const TensorImp& n, TensorImp& p1, const TensorImp& p2) {
+        if (!kelpy_sme::available()) return false;
+        const size_t nd = n.shape.size();
+        const size_t M = n.shape[nd - 2], N = n.shape[nd - 1], K = p2.shape[nd - 2];
+        if (!kelpy_sme::worthwhile(M, K, N)) return false;
+        const MatLayout lg = mat_layout(M, N, n.strides[nd - 2], n.strides[nd - 1]);
+        const MatLayout lp = mat_layout(K, N, p2.strides[nd - 2], p2.strides[nd - 1]);
+        const MatLayout lc = mat_layout(M, K, p1.strides[nd - 2], p1.strides[nd - 1]);
+        if (!lg.ok || !lp.ok || !lc.ok || lc.t) return false;
+        const float* G = n.grad_storage->data.data();
+        const float* P = p2.storage->data.data();
+        float* C = p1.grad_storage->data.data();
+        for_each_batch(n, p2, p1, [&](size_t og, size_t op, size_t oc) {
+            kelpy_sme::sgemm(lg.t, !lp.t, (int)M, (int)K, (int)N, G + og, lg.ld, P + op, lp.ld, C + oc, lc.ld, true);
+        });
+        return true;
+    }
+
+    // dP2 += P1^T @ G   (P1 = M x K;  G = M x N;  dP2 = K x N)
+    static bool sme_backward_p2(const TensorImp& n, const TensorImp& p1, TensorImp& p2) {
+        if (!kelpy_sme::available()) return false;
+        const size_t nd = n.shape.size();
+        const size_t M = n.shape[nd - 2], N = n.shape[nd - 1], K = p1.shape[nd - 1];
+        if (!kelpy_sme::worthwhile(K, N, M)) return false;
+        const MatLayout lg = mat_layout(M, N, n.strides[nd - 2], n.strides[nd - 1]);
+        const MatLayout lp = mat_layout(M, K, p1.strides[nd - 2], p1.strides[nd - 1]);
+        const MatLayout lc = mat_layout(K, N, p2.strides[nd - 2], p2.strides[nd - 1]);
+        if (!lg.ok || !lp.ok || !lc.ok || lc.t) return false;
+        const float* G = n.grad_storage->data.data();
+        const float* P = p1.storage->data.data();
+        float* C = p2.grad_storage->data.data();
+        for_each_batch(p1, n, p2, [&](size_t op, size_t og, size_t oc) {
+            kelpy_sme::sgemm(!lp.t, lg.t, (int)K, (int)N, (int)M, P + op, lp.ld, G + og, lg.ld, C + oc, lc.ld, true);
+        });
+        return true;
+    }
+
     void backward_matmul(std::shared_ptr<TensorImp> n) {
         auto& p1 = n->parents[0];
         auto& p2 = n->parents[1];
 
-        if (p1->requires_grad) {
-            const bool z = p2->is_contiguous() && n->is_contiguous();
+        if (p1->requires_grad && !sme_backward_p1(*n, *p1, *p2)) {
+            const bool z = p1->is_contiguous() && p2->is_contiguous() && n->is_contiguous();
 
             if (z && n->shape[n->shape.size() - 2] == 128 && n->shape[n->shape.size() - 1] == 256 && p2->shape[p2->shape.size() - 2] == 784 && p2->shape[p2->shape.size() - 1] == 256) {
                 std::vector<size_t> coord(n->shape.size(), 0);
@@ -1414,8 +1497,8 @@ private:
             }
         }
 
-        if (p2->requires_grad) {
-            const bool z = p1->is_contiguous() && n->is_contiguous();
+        if (p2->requires_grad && !sme_backward_p2(*n, *p1, *p2)) {
+            const bool z = p1->is_contiguous() && p2->is_contiguous() && n->is_contiguous();
 
             if (z && p1->shape[p1->shape.size() - 2] == 128 && p1->shape[p1->shape.size() - 1] == 784 && n->shape[n->shape.size() - 2] == 128 && n->shape[n->shape.size() - 1] == 256) {
                 std::vector<size_t> coord(n->shape.size(), 0);
@@ -2190,12 +2273,38 @@ private:
 public:
     std::shared_ptr<TensorImp> imp;
 
-    std::vector<float>& get_data() const {
-        return this->imp->storage->data;
+    // Logical (row-major) copy of the elements this tensor views.  Views (transpose, slice,
+    // offsets) share storage with their parent, so the raw storage is not the tensor's contents.
+    std::vector<float> gather_logical(const std::vector<float>& src) const {
+        const auto& sh = this->imp->shape;
+        const auto& st = this->imp->strides;
+        const size_t len = this->imp->length;
+        const size_t off = this->imp->offset;
+        if (this->imp->is_contiguous()) {
+            return std::vector<float>(src.begin() + off, src.begin() + off + len);
+        }
+        std::vector<float> out(len);
+        std::vector<size_t> coord(sh.size(), 0);
+        size_t idx = off;
+        for (size_t n = 0; n < len; ++n) {
+            out[n] = src[idx];
+            for (int d = static_cast<int>(sh.size()) - 1; d >= 0; --d) {
+                ++coord[d];
+                idx += st[d];
+                if (coord[d] < sh[d]) break;
+                idx -= sh[d] * st[d];
+                coord[d] = 0;
+            }
+        }
+        return out;
     }
-    
-    std::vector<float>& get_grads() const {
-        if (this->imp->requires_grad) return this->imp->grad_storage->data;
+
+    std::vector<float> get_data() const {
+        return gather_logical(this->imp->storage->data);
+    }
+
+    std::vector<float> get_grads() const {
+        if (this->imp->requires_grad) return gather_logical(this->imp->grad_storage->data);
         else throw std::invalid_argument("This Tensor does not have gradients");
     }
 
@@ -3062,6 +3171,9 @@ public:
     }
 
     Tensor matmul(const Tensor& other) const {
+        if (this->imp->shape.size() < 2 || other.imp->shape.size() < 2) {
+            throw std::invalid_argument("matmul needs tensors with at least 2 dimensions");
+        }
         if (this->imp->shape.size() != other.imp->shape.size() || this->imp->shape[this->imp->shape.size() - 1] != other.imp->shape[this->imp->shape.size() - 2]) {
             throw std::invalid_argument("Invalid dimensions for extended 2D Tensor multiplication");
         }
@@ -3086,7 +3198,9 @@ public:
         const bool b_contiguous = other.is_contiguous();
         const bool x = a_contiguous && b_contiguous;
 
-        for (size_t n = 0; n < out.imp->length; n += out.imp->shape[this->imp->shape.size() - 1] * out.imp->shape[this->imp->shape.size() - 2]) {
+        const bool sme_done = sme_forward(*this->imp, *other.imp, *out.imp);
+
+        for (size_t n = 0; !sme_done && n < out.imp->length; n += out.imp->shape[this->imp->shape.size() - 1] * out.imp->shape[this->imp->shape.size() - 2]) {
             if (x && this->imp->shape[this->imp->shape.size() - 2] == 128 && this->imp->shape[this->imp->shape.size() - 1] == 784 && other.imp->shape[other.imp->shape.size() - 2] == 784 && other.imp->shape[other.imp->shape.size() - 1] == 256) {
                 matmul_kernel_strided_128x784x256_contiguous(this->imp->storage->data.data(), other.imp->storage->data.data(), out.imp->storage->data.data(), ti, oi, outi);
             }
@@ -5097,6 +5211,8 @@ std::vector<Slice> parse_slices(const py::object& key, const std::vector<size_t>
 
 
 PYBIND11_MODULE(kelpy, t) {
+    t.def("sme_available", []() { return kelpy_sme::available(); });
+    t.def("set_sme", [](bool on) { kelpy_sme::set_enabled(on); return kelpy_sme::available(); }, py::arg("on"));
     py::class_<Tensor>(t, "Tensor")
         .def(py::init<std::vector<size_t>, const bool>(), py::arg("shape"), py::arg("requires_grad") = false)
         .def(py::init<std::vector<size_t>, std::vector<float>, const bool>(), py::arg("shape"), py::arg("data"), py::arg("requires_grad") = false)

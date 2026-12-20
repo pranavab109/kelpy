@@ -1,6 +1,22 @@
 
 cmake_minimum_required(VERSION 3.22)
-project(kelpy LANGUAGES CXX)
+project(kelpy VERSION 0.1.0 LANGUAGES CXX)
+
+# SME GEMM (Apple M4/M5 and later, arm64 only).  Off-device CI can use -DKELPY_SME_STUB=ON to
+# build the same driver against plain C++ stand-ins for the two assembly kernels.
+option(KELPY_SME_STUB "Build the SME GEMM driver with C++ stand-in kernels (testing only)" OFF)
+set(KELPY_SME_ENABLED OFF)
+if(APPLE AND NOT KELPY_SME_STUB)
+    # the .s files are arm64-only: skip them if a universal2/x86_64 slice is requested
+    set(_archs "${CMAKE_OSX_ARCHITECTURES}")
+    if(_archs STREQUAL "" AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set(_archs "arm64")
+    endif()
+    if(_archs STREQUAL "arm64")
+        enable_language(ASM)
+        set(KELPY_SME_ENABLED ON)
+    endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,12 +43,28 @@ endif()
 
 # Build Python extension
 pybind11_add_module(kelpy NO_EXTRAS src/kelpy/kelpy.cpp)
+target_include_directories(kelpy PRIVATE src/kelpy)
+
+if(KELPY_SME_ENABLED)
+    set(KELPY_SME_ASM
+        src/kelpy/sme/t1664_macro_pf.s
+        src/kelpy/sme/t1664_macro_pf_db.s)
+    set_source_files_properties(${KELPY_SME_ASM} PROPERTIES
+        LANGUAGE ASM
+        COMPILE_OPTIONS "-march=armv9.2-a+sme2")
+    target_sources(kelpy PRIVATE ${KELPY_SME_ASM})
+    target_compile_definitions(kelpy PRIVATE KELPY_SME=1)
+elseif(KELPY_SME_STUB)
+    target_compile_definitions(kelpy PRIVATE KELPY_SME_STUB=1)
+endif()
 
 # Compiler optimizations
 if(MSVC)
     target_compile_options(kelpy PRIVATE /O2 /fp:fast)
 else()
-    target_compile_options(kelpy PRIVATE -O3 -ffast-math -Wall)
+    # -fno-finite-math-only: attention masks use -inf, which plain -ffast-math lets the compiler
+    # assume never occurs
+    target_compile_options(kelpy PRIVATE -O3 -ffast-math -fno-finite-math-only -Wall)
 endif()
 
 # OpenMP configuration
