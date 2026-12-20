@@ -11,6 +11,9 @@
 //   (neither)        available() is false and sgemm() must not be called.
 #pragma once
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <map>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +69,17 @@ constexpr int DIRECT_MAX_M = 512;               // direct-B (no B packing) wins 
 
 inline long round_up(long x, long m) { return (x + m - 1) / m * m; }
 
+// Optional call statistics (kelpy.profile(True)): number of sgemm calls, seconds spent in them,
+// seconds of that spent packing, and FLOPs done.
+struct Stats { unsigned long long calls = 0; double sec = 0, pack = 0, flops = 0; };
+inline Stats& stats() { static Stats s; return s; }
+// per-shape breakdown: key = {ta, tb, M, N, K}
+inline std::map<std::array<int, 5>, Stats>& shape_stats() { static std::map<std::array<int, 5>, Stats> m; return m; }
+inline bool& stats_on() { static bool on = false; return on; }
+inline double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // ---- availability ------------------------------------------------------------------------
 inline bool hw_has_sme() {
 #if defined(KELPY_SME_STUB)
@@ -86,7 +100,9 @@ inline void set_enabled(bool on) { enabled_flag() = on && hw_has_sme(); }
 
 // Is a GEMM of this size worth the SME path?  (tiny problems stay on the plain C++ kernels)
 inline bool worthwhile(long M, long N, long K) {
-    return M >= 8 && N >= 8 && K >= 16 && 2.0 * M * N * K >= 1.0e6;
+    // the kernel accepts any K; with tiny K the product is limited by C traffic but is still
+    // far faster than the scalar kernels
+    return M >= 8 && N >= 8 && K >= 4 && 2.0 * M * N * K >= 1.0e6;
 }
 
 // ---- packing (NEON 4x4-transpose path on arm64, scalar elsewhere) --------------------------
@@ -169,6 +185,11 @@ inline void sgemm(bool ta, bool tb, int M, int N, int K, const float* A, long ld
     }
     const bool direct = !tb && M <= DIRECT_MAX_M;     // read B in place, pack only A
     Workspace& ws = workspace();
+    const bool st = stats_on();
+    const double t_start = st ? now_s() : 0.0;
+    double t_pack = 0.0;
+    auto tp0 = [&]() { return st ? now_s() : 0.0; };
+    auto tp1 = [&](double a) { if (st) t_pack += now_s() - a; };
     const long ldc4 = ldc * (long)sizeof(float), ldb4 = ldb * (long)sizeof(float);
 
     for (int jc = 0; jc < N; jc += NC) {
@@ -185,15 +206,19 @@ inline void sgemm(bool ta, bool tb, int M, int N, int K, const float* A, long ld
             const float* Bd = nullptr;           // direct B pointer (row-major, ldb)
             if (!direct) {
                 float* pb = ws.pb.get((size_t)round_up(nc, NR) * kc);
+                const double a0 = tp0();
                 if (tb) pack_rows_t(B + (long)jc * ldb + pc, ldb, nc, kc, NR, kc, pb);
                 else    pack_cols(B + (long)pc * ldb + jc, ldb, kc, nc, NR, kc, pb);
+                tp1(a0);
                 pbp = pb;
                 if (nr_rem > 0) rpanel = pb + (long)fnn * kc * NR;
             } else {
                 Bd = B + (long)pc * ldb + jc;
                 if (nr_rem > 0) {
                     float* pr = ws.pr.get((size_t)kc * NR);
+                    const double a0 = tp0();
                     pack_cols(Bd + (long)fnn * NR, ldb, kc, nr_rem, NR, kc, pr);
+                    tp1(a0);
                     rpanel = pr;
                 }
             }
@@ -201,8 +226,10 @@ inline void sgemm(bool ta, bool tb, int M, int N, int K, const float* A, long ld
             for (int ic = 0; ic < M; ic += MC) {
                 const int mc = std::min(MC, M - ic);
                 float* pa = ws.pa.get((size_t)round_up(mc, MR) * kc);
+                const double a0 = tp0();
                 if (ta) pack_cols(A + (long)pc * lda + ic, lda, kc, mc, MR, kc, pa);
                 else    pack_rows_t(A + (long)ic * lda + pc, lda, mc, kc, MR, kc, pa);
+                tp1(a0);
 
                 const int fm = mc / MR, mr_rem = mc - fm * MR;
                 float* Cb = C + (long)ic * ldc + jc;
@@ -237,6 +264,14 @@ inline void sgemm(bool ta, bool tb, int M, int N, int K, const float* A, long ld
                 }
             }
         }
+    }
+    if (st) {
+        const double dt = now_s() - t_start;
+        const double fl = 2.0 * M * N * (double)K;
+        Stats& S = stats();
+        ++S.calls; S.sec += dt; S.pack += t_pack; S.flops += fl;
+        Stats& P = shape_stats()[{ta ? 1 : 0, tb ? 1 : 0, M, N, K}];
+        ++P.calls; P.sec += dt; P.pack += t_pack; P.flops += fl;
     }
 }
 

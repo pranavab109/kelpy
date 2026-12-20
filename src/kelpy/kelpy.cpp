@@ -20,6 +20,88 @@
 #include <cstdlib>
 #include <iostream>
 #include "sme_gemm.hpp"
+#include <map>
+#include <chrono>
+
+// ---- lightweight op profiler: kelpy.profile(True) ... kelpy.profile_report() ----------------
+struct ProfState {
+    bool on = false;
+    std::map<std::string, std::pair<double, unsigned long long>> t;   // name -> (seconds, calls)
+};
+static ProfState& prof() { static ProfState p; return p; }
+struct ProfScope {
+    const char* name; double t0;
+    explicit ProfScope(const char* n) : name(n), t0(-1.0) {
+        if (prof().on) t0 = kelpy_sme::now_s();
+    }
+    ~ProfScope() {
+        if (t0 >= 0.0) { auto& e = prof().t[name]; e.first += kelpy_sme::now_s() - t0; ++e.second; }
+    }
+};
+static const char* const BWD_NAMES[] = {
+    "bwd:NONE", "bwd:ADD", "bwd:SUB", "bwd:MUL", "bwd:DIV", "bwd:POW", "bwd:MATMUL", "bwd:CONV2D",
+    "bwd:MAXPOOL2D", "bwd:RELU", "bwd:LEAKYRELU", "bwd:GELU", "bwd:SIGMOID", "bwd:SUM", "bwd:MEAN",
+    "bwd:VARIANCE", "bwd:TRANSPOSE", "bwd:CONCAT", "bwd:SOFTMAX", "bwd:SOFTMAX_CE", "bwd:SPARSE_SCE",
+    "bwd:RESHAPE", "bwd:EMBED", "bwd:SLICE"};
+static std::string prof_report() {
+    std::vector<std::pair<std::string, std::pair<double, unsigned long long>>> v(prof().t.begin(), prof().t.end());
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.first > b.second.first; });
+    std::ostringstream o;
+    o << "op                          calls    total ms    avg us\n";
+    double tot = 0;
+    for (auto& e : v) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%-24s %9llu %11.2f %9.2f\n", e.first.c_str(), e.second.second,
+                      e.second.first * 1e3, e.second.first / std::max(1ULL, e.second.second) * 1e6);
+        o << buf; tot += e.second.first;
+    }
+    const auto& S = kelpy_sme::stats();
+    if (S.calls) {
+        char buf[200];
+        std::snprintf(buf, sizeof buf,
+                      "\nSME sgemm: %llu calls, %.2f ms total (%.1f%% packing), %.1f GFLOPS incl. packing, avg %.1f us/call\n",
+                      S.calls, S.sec * 1e3, 100.0 * S.pack / std::max(S.sec, 1e-12), S.flops / std::max(S.sec, 1e-12) * 1e-9,
+                      S.sec / S.calls * 1e6);
+        o << buf;
+        o << "\nSME per shape (ta/tb = operand used transposed)   calls   avg us   GFLOPS   pack%\n";
+        std::vector<std::pair<std::array<int, 5>, kelpy_sme::Stats>> sv(kelpy_sme::shape_stats().begin(), kelpy_sme::shape_stats().end());
+        std::sort(sv.begin(), sv.end(), [](auto& a, auto& b) { return a.second.sec > b.second.sec; });
+        for (auto& e : sv) {
+            const auto& k = e.first; const auto& st = e.second;
+            std::snprintf(buf, sizeof buf, "  %5dx%-5dx%-5d ta=%d tb=%d %17llu %8.1f %8.0f %6.1f\n", k[2], k[3], k[4], k[0], k[1],
+                          st.calls, st.sec / st.calls * 1e6, st.flops / st.sec * 1e-9, 100.0 * st.pack / st.sec);
+            o << buf;
+        }
+    }
+    return o.str();
+}
+
+// Visit a broadcast elementwise problem one ROW (last dimension) at a time.  Only the outer
+// dimensions are walked with a coordinate counter, so the per-row work is a tight loop the
+// compiler can vectorise.  s0/s1/s2 are per-dimension strides of three operands (0 = broadcast),
+// o0/o1/o2 their start offsets; f(n, i0, i1, i2, ls0, ls1, ls2) gets the row's start offsets and
+// the last-dimension strides.
+template <class F>
+static inline void walk_rows(const std::vector<size_t>& shape, const std::vector<size_t>& s0,
+                             const std::vector<size_t>& s1, const std::vector<size_t>& s2,
+                             size_t o0, size_t o1, size_t o2, F&& f) {
+    const size_t nd = shape.size();
+    if (nd == 0) { f(size_t{1}, o0, o1, o2, size_t{0}, size_t{0}, size_t{0}); return; }
+    const size_t inner = shape[nd - 1];
+    size_t rows = 1;
+    for (size_t d = 0; d + 1 < nd; ++d) rows *= shape[d];
+    if (inner == 0 || rows == 0) return;
+    std::vector<size_t> coord(nd - 1, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        f(inner, o0, o1, o2, s0[nd - 1], s1[nd - 1], s2[nd - 1]);
+        for (int d = static_cast<int>(nd) - 2; d >= 0; --d) {
+            ++coord[d]; o0 += s0[d]; o1 += s1[d]; o2 += s2[d];
+            if (coord[d] < shape[d]) break;
+            coord[d] = 0;
+            o0 -= shape[d] * s0[d]; o1 -= shape[d] * s1[d]; o2 -= shape[d] * s2[d];
+        }
+    }
+}
 
 namespace py = pybind11;
 
@@ -976,38 +1058,26 @@ private:
                 st2[d2 + d] = (p2->shape[d] == 1) ? 0 : p2->strides[d];
             }
 
-            std::vector<size_t> coord(ndim, 0);
-
-            size_t p1i = p1->offset, p2i = p2->offset, ni = n->offset;
-
-            for (size_t x = 0; x < n->length; ++x) {
-
-                float g = n->grad_storage->data[ni];
-
-                if (p1->requires_grad)
-                    p1->grad_storage->data[p1i] += g;
-
-                if (p2->requires_grad)
-                    p2->grad_storage->data[p2i] += g;
-                
-                for (int d = ndim - 1; d >= 0; --d) {
-
-                    ++coord[d];
-
-                    p1i += st1[d];
-                    p2i += st2[d];
-                    ni  += n->strides[d];
-
-                    if (coord[d] < n->shape[d])
-                        break;
-
-                    coord[d] = 0;
-
-                    p1i -= n->shape[d] * st1[d];
-                    p2i -= n->shape[d] * st2[d];
-                    ni  -= n->shape[d] * n->strides[d];
+            // accumulate one row of the incoming gradient into a parent's gradient
+            auto acc = [](float* pg, size_t n_in, size_t sp, const float* ng, size_t sn) {
+                if (sp == 1 && sn == 1) {
+                    for (size_t j = 0; j < n_in; ++j) pg[j] += ng[j];
+                } else if (sp == 0) {                 // parent broadcast along the row: reduce
+                    float t = 0;
+                    for (size_t j = 0; j < n_in; ++j) t += ng[j * sn];
+                    *pg += t;
+                } else {
+                    for (size_t j = 0; j < n_in; ++j) pg[j * sp] += ng[j * sn];
                 }
-            }
+            };
+            float* G1 = p1->requires_grad ? p1->grad_storage->data.data() : nullptr;
+            float* G2 = p2->requires_grad ? p2->grad_storage->data.data() : nullptr;
+            const float* NG = n->grad_storage->data.data();
+            walk_rows(n->shape, n->strides, st1, st2, n->offset, p1->offset, p2->offset,
+                      [&](size_t cnt, size_t ni, size_t p1i, size_t p2i, size_t sn, size_t s1, size_t s2) {
+                          if (G1) acc(G1 + p1i, cnt, s1, NG + ni, sn);
+                          if (G2) acc(G2 + p2i, cnt, s2, NG + ni, sn);
+                      });
         }
         else {
             auto& p = n->parents[0];
@@ -1875,11 +1945,11 @@ private:
         auto& p = n->parents[0];
         if (p->requires_grad) {
             if (p->is_contiguous() && n->is_contiguous()) {
-                for (size_t i = 0; i < p->length; ++i) {
-                    if (p->storage->data[p->offset + i] >= 0) {
-                        p->grad_storage->data[p->offset + i] += n->grad_storage->data[n->offset + i];
-                    }
-                }
+                const float* pd = p->storage->data.data() + p->offset;
+                float* pg = p->grad_storage->data.data() + p->offset;
+                const float* ng = n->grad_storage->data.data() + n->offset;
+                const size_t len = p->length;
+                for (size_t i = 0; i < len; ++i) pg[i] += pd[i] >= 0.0f ? ng[i] : 0.0f;
             }
             else {
                 std::vector<size_t> coord(n->shape.size(), 0);
@@ -1912,14 +1982,12 @@ private:
         auto& p = n->parents[0];
         if (p->requires_grad) {
             if (p->is_contiguous() && n->is_contiguous()) {
-                for (size_t i = 0; i < p->length; ++i) {
-                    if (p->storage->data[p->offset + i] >= 0) {
-                        p->grad_storage->data[p->offset + i] += n->grad_storage->data[n->offset + i];
-                    }
-                    else {
-                        p->grad_storage->data[p->offset + i] += n->alpha * n->grad_storage->data[n->offset + i];
-                    }
-                }
+                const float* pd = p->storage->data.data() + p->offset;
+                float* pg = p->grad_storage->data.data() + p->offset;
+                const float* ng = n->grad_storage->data.data() + n->offset;
+                const float alpha = n->alpha;
+                const size_t len = p->length;
+                for (size_t i = 0; i < len; ++i) pg[i] += ng[i] * (pd[i] >= 0.0f ? 1.0f : alpha);
             }
             else {
                 std::vector<size_t> coord(n->shape.size(), 0);
@@ -2725,6 +2793,7 @@ public:
     }
 
     Tensor operator+(const Tensor& other) const {
+        ProfScope ps_("fwd:add");
         if (this->imp->shape.size() == 2 && this->imp->shape[0] == 128 && this->imp->shape[1] == 256 && ((other.imp->shape[0] == 256 && other.imp->shape.size() == 1) || (other.imp->shape.size() == 2 && other.imp->shape[0] == 1 && other.imp->shape[1] == 256)) && this->is_contiguous() && other.is_contiguous()) {
             return this->add_kernel_128x256_256_2d_contiguous(other);
         }
@@ -2764,33 +2833,26 @@ public:
 
         Tensor out(out_shape, this->imp->requires_grad || other.imp->requires_grad);
 
-        std::vector<size_t> coord(ndim, 0);
-
-        size_t ai = this->imp->offset;
-        size_t bi = other.imp->offset;
-        size_t oi = out.imp->offset;
-
-        for (size_t n = 0; n < out.imp->length; ++n) {
-
-            out.imp->storage->data[oi] = this->imp->storage->data[ai] + other.imp->storage->data[bi];
-
-            for (int d = ndim - 1; d >= 0; --d) {
-
-                ++coord[d];
-
-                ai += astrides[d];
-                bi += bstrides[d];
-                oi += out.imp->strides[d];
-
-                if (coord[d] < out_shape[d])
-                    break;
-
-                coord[d] = 0;
-
-                ai -= out_shape[d] * astrides[d];
-                bi -= out_shape[d] * bstrides[d];
-                oi -= out_shape[d] * out.imp->strides[d];
-            }
+        {
+            const float* A = this->imp->storage->data.data();
+            const float* B = other.imp->storage->data.data();
+            float* O = out.imp->storage->data.data();
+            walk_rows(out_shape, astrides, bstrides, out.imp->strides, this->imp->offset, other.imp->offset,
+                      out.imp->offset,
+                      [&](size_t n, size_t ai, size_t bi, size_t oi, size_t sa, size_t sb, size_t so) {
+                          const float* a = A + ai; const float* b = B + bi; float* o = O + oi;
+                          if (so == 1 && sa == 1 && sb == 1) {
+                              for (size_t j = 0; j < n; ++j) o[j] = a[j] + b[j];
+                          } else if (so == 1 && sa == 1 && sb == 0) {
+                              const float bv = *b;
+                              for (size_t j = 0; j < n; ++j) o[j] = a[j] + bv;
+                          } else if (so == 1 && sa == 0 && sb == 1) {
+                              const float av = *a;
+                              for (size_t j = 0; j < n; ++j) o[j] = av + b[j];
+                          } else {
+                              for (size_t j = 0; j < n; ++j) o[j * so] = a[j * sa] + b[j * sb];
+                          }
+                      });
         }
 
         if (out.imp->requires_grad) {
@@ -3171,6 +3233,7 @@ public:
     }
 
     Tensor matmul(const Tensor& other) const {
+        ProfScope ps_("fwd:matmul");
         if (this->imp->shape.size() < 2 || other.imp->shape.size() < 2) {
             throw std::invalid_argument("matmul needs tensors with at least 2 dimensions");
         }
@@ -3641,10 +3704,13 @@ public:
     }
 
     Tensor relu() const {
+        ProfScope ps_("fwd:relu");
         Tensor out(this->imp->shape, this->imp->storage->data, this->imp->requires_grad);
 
-        for (auto& x : out.imp->storage->data) {
-            if (x < 0) x = 0;
+        {   // branchless: a conditional store cannot be vectorised and mispredicts on random signs
+            float* d = out.imp->storage->data.data();
+            const size_t len = out.imp->storage->data.size();
+            for (size_t i = 0; i < len; ++i) { const float v = d[i]; d[i] = v < 0.0f ? 0.0f : v; }
         }
 
         if (out.imp->requires_grad) {
@@ -3656,10 +3722,13 @@ public:
     }
 
     Tensor leaky_relu(float alpha = 0.01) const {
+        ProfScope ps_("fwd:leaky_relu");
         Tensor out(this->imp->shape, this->imp->storage->data, this->imp->requires_grad);
 
-        for (auto& x : out.imp->storage->data) {
-            if (x < 0) x = alpha * x;
+        {
+            float* d = out.imp->storage->data.data();
+            const size_t len = out.imp->storage->data.size();
+            for (size_t i = 0; i < len; ++i) { const float v = d[i]; d[i] = v < 0.0f ? alpha * v : v; }
         }
 
         if (out.imp->requires_grad) {
@@ -3945,6 +4014,7 @@ public:
     }
 
     Tensor softmax_cross_entropy(const Tensor& target, const int axis = 1, const int reduction = 0) const {
+        ProfScope ps_("fwd:softmax_cross_entropy");
         if (this->imp->shape != target.imp->shape) {
             throw std::runtime_error("target must be of the same shape");
         }
@@ -4244,7 +4314,10 @@ public:
         std::vector<std::shared_ptr<TensorImp>> topo;
         std::set<TensorImp*> visited;
 
-        build_topo(&topo, &visited, this->imp);
+        {
+            ProfScope ps_("bwd:build_topo");
+            build_topo(&topo, &visited, this->imp);
+        }
 
         this->imp->grad_storage->data[this->imp->offset] = 1.0f;
 
@@ -4252,6 +4325,7 @@ public:
             auto& n = *it;
 
             if (n->requires_grad) {
+                ProfScope ps_(BWD_NAMES[static_cast<int>(n->op_type)]);
                 switch (n->op_type) {
                 case Operation::ADD: {
                     backward_add(n);
@@ -4867,12 +4941,22 @@ public:
     }
 
     void step() {
+        ProfScope ps_("opt:adam_step");
         float b1c = 1 - std::pow(beta1, t);
         float b2c = 1 - std::pow(beta2, t);
         double cs = 0;
 
         for (int k = 0; k < parameters.size(); ++k) {
             Tensor* p = parameters[k];
+            if (p->is_contiguous()) {   // fast path: plain vectorised, parallel sum of squares
+                const float* g = p->imp->grad_storage->data.data() + p->imp->offset;
+                const long len = static_cast<long>(p->imp->length);
+                double part = 0;
+                #pragma omp parallel for simd reduction(+ : part) schedule(static) if (len >= 32768)
+                for (long i = 0; i < len; ++i) part += static_cast<double>(g[i]) * g[i];
+                cs += part;
+                continue;
+            }
             std::vector<size_t> coord(p->imp->shape.size(), 0);
             size_t pi = p->imp->offset;
             for (size_t i = 0; i < p->imp->length; ++i) {
@@ -4893,9 +4977,11 @@ public:
             }
         }
         float gnorm = std::sqrt(cs);
+        const float clip_scale = (gnorm > max_norm) ? max_norm / gnorm : 1.0f;   // applied inside the update
         if (gnorm > max_norm) {
             for (int k = 0; k < parameters.size(); ++k) {
                 Tensor* p = parameters[k];
+                if (p->is_contiguous()) continue;   // contiguous: scaled in the fused update
                 std::vector<size_t> coord(p->imp->shape.size(), 0);
                 size_t pi = p->imp->offset;
                 for (size_t i = 0; i < p->imp->length; ++i) {
@@ -4922,15 +5008,21 @@ public:
             float mh, vh;
 
             if (p->is_contiguous()) {
-                size_t j = 0;
-                for (size_t i = p->imp->offset; i < p->imp->length + p->imp->offset; ++i) {
-                    float g = p->imp->grad_storage->data[i];
-                    s.m[j] = beta1 * s.m[j] + (1 - beta1) * g;
-                    s.v[j] = beta2 * s.v[j] + (1 - beta2) * g * g;
-                    mh = s.m[j] / b1c;
-                    vh = s.v[j] / b2c;
-                    p->imp->storage->data[i] -= lr * mh / (epsilon + std::sqrt(vh));
-                    ++j;
+                const float* g = p->imp->grad_storage->data.data() + p->imp->offset;
+                float* w = p->imp->storage->data.data() + p->imp->offset;
+                float* m = s.m.data();
+                float* v = s.v.data();
+                const long len = static_cast<long>(p->imp->length);
+                const float lr_c = lr / b1c, inv_b2c = 1.0f / b2c;
+                const float b1 = beta1, b2 = beta2, ob1 = 1 - beta1, ob2 = 1 - beta2, eps = epsilon;
+                #pragma omp parallel for simd schedule(static) if (len >= 32768)
+                for (long i = 0; i < len; ++i) {
+                    const float gi = g[i] * clip_scale;
+                    const float mi = b1 * m[i] + ob1 * gi;
+                    const float vi = b2 * v[i] + ob2 * gi * gi;
+                    m[i] = mi;
+                    v[i] = vi;
+                    w[i] -= lr_c * mi / (eps + std::sqrt(vi * inv_b2c));
                 }
             }
             else {
@@ -5211,6 +5303,9 @@ std::vector<Slice> parse_slices(const py::object& key, const std::vector<size_t>
 
 
 PYBIND11_MODULE(kelpy, t) {
+    t.def("profile", [](bool on) { prof().on = on; kelpy_sme::stats_on() = on; }, py::arg("on") = true);
+    t.def("profile_reset", []() { prof().t.clear(); kelpy_sme::stats() = kelpy_sme::Stats{}; kelpy_sme::shape_stats().clear(); });
+    t.def("profile_report", []() { return prof_report(); });
     t.def("sme_available", []() { return kelpy_sme::available(); });
     t.def("set_sme", [](bool on) { kelpy_sme::set_enabled(on); return kelpy_sme::available(); }, py::arg("on"));
     py::class_<Tensor>(t, "Tensor")

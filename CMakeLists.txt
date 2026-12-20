@@ -1,6 +1,6 @@
 
 cmake_minimum_required(VERSION 3.22)
-project(kelpy VERSION 0.1.0 LANGUAGES CXX)
+project(kelpy VERSION 0.1.1 LANGUAGES CXX)
 
 # SME GEMM (Apple M4/M5 and later, arm64 only).  Off-device CI can use -DKELPY_SME_STUB=ON to
 # build the same driver against plain C++ stand-ins for the two assembly kernels.
