@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased
+## v0.3.1 22/12/2026
+
+### Changed
+- `view` requires a contiguous tensor and shares storage.
+- `reshape` accepts non-contiguous tensors, copying when needed.
+- Full-tensor `argmax` returns the logical row-major position.
+- `set_item` takes a logical index and raises when it's out of range.
+- `DataLoaderCSV` raises on a missing file, header or malformed row,
+  label outside 0-9, row-count mismatch or `mb_size=0`.
+- `Adam` rejects `None` and parameters without `requires_grad`.
+
+### Fixed
+- `max` and `argmax` with `axis=-1` no longer raise.
+- `argmax(axis)` returns positions along the axis.
+- Gradients for `max(axis)` go to the correct elements.
+- `relu`, `leaky_relu`, `gelu`, `sigmoid`, `conv2d` and `maxpool2d`
+  work on sliced and transposed tensors.
+- Out-of-bounds gradient accesses with offset or sliced tensors.
+- `softmax_cross_entropy` with `axis=-1`, including a heap overflow
+  on non-contiguous inputs.
+- `embedding` accepts tensor tokens from Python.
+- `Adam` no longer crashes if its parameters are garbage-collected.
+- Profiler labels for backward ops.
+
+
+## v0.3.0 20/12/2026
 
 ### Added
 - Apple SME matmul path (M4/M5 and later): single-threaded fp32 GEMM on the SME unit for

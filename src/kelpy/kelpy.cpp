@@ -51,12 +51,13 @@ struct ProfScope {
 };
 
 static const char *const BWD_NAMES[] = {
-    "bwd:NONE",       "bwd:ADD",     "bwd:SUB",       "bwd:MUL",
-    "bwd:DIV",        "bwd:POW",     "bwd:MATMUL",    "bwd:CONV2D",
-    "bwd:MAXPOOL2D",  "bwd:RELU",    "bwd:LEAKYRELU", "bwd:GELU",
-    "bwd:SIGMOID",    "bwd:SUM",     "bwd:MEAN",      "bwd:VARIANCE",
-    "bwd:TRANSPOSE",  "bwd:CONCAT",  "bwd:SOFTMAX",   "bwd:SOFTMAX_CE",
-    "bwd:SPARSE_SCE", "bwd:RESHAPE", "bwd:EMBED",     "bwd:SLICE"};
+    "bwd:NONE",       "bwd:MAX",        "bwd:ADD",     "bwd:SUB",
+    "bwd:MUL",        "bwd:DIV",        "bwd:POW",     "bwd:MATMUL",
+    "bwd:CONV2D",     "bwd:MAXPOOL2D",  "bwd:RELU",    "bwd:LEAKYRELU",
+    "bwd:GELU",       "bwd:SIGMOID",    "bwd:SUM",     "bwd:MEAN",
+    "bwd:VARIANCE",   "bwd:TRANSPOSE",  "bwd:CONCAT",  "bwd:SOFTMAX",
+    "bwd:SOFTMAX_CE", "bwd:SPARSE_SCE", "bwd:RESHAPE", "bwd:EMBED",
+    "bwd:SLICE"};
 
 static std::string prof_report() {
     std::vector<std::pair<std::string, std::pair<double, unsigned long long>>>
@@ -156,6 +157,7 @@ Tensor linear3d(const Tensor &, Linear &);
 
 enum class Operation {
     NONE,
+    MAX,
     ADD,
     SUB,
     MUL,
@@ -186,6 +188,10 @@ struct Conv2DMetadata {
     size_t padding;
     size_t kernel_size;
     size_t stride;
+};
+
+struct MaxMetadata {
+    std::vector<size_t> argmax;
 };
 
 struct Slice {
@@ -230,6 +236,7 @@ class TensorImp {
     float alpha = 0.01;
     int tra, trb;
     std::shared_ptr<Conv2DMetadata> convmd = std::make_shared<Conv2DMetadata>();
+    std::shared_ptr<MaxMetadata> maxmd = std::make_shared<MaxMetadata>();
     std::shared_ptr<std::vector<size_t>> buffer =
         std::make_shared<std::vector<size_t>>();
     std::shared_ptr<std::vector<size_t>> buffer2 =
@@ -267,7 +274,7 @@ class TensorImp {
     }
 
     std::vector<float> max(const int axis = -1) const {
-        if (axis < -1 || axis >= this->shape.size()) {
+        if (axis < -1 || axis >= static_cast<int>(this->shape.size())) {
             throw std::invalid_argument("Invalid axis for max()");
         }
 
@@ -279,7 +286,8 @@ class TensorImp {
             }
 
             return std::vector<float>{xm};
-        } else if (axis == -1) {
+        }
+        else if (axis == -1) {
             float xm = ninf;
             std::vector<size_t> coord(this->shape.size(), 0);
             size_t ti = this->offset;
@@ -302,7 +310,8 @@ class TensorImp {
             }
 
             return std::vector<float>{xm};
-        } else {
+        }
+        else {
             std::vector<float> outdata(this->length / this->shape[axis]);
             std::vector<size_t> coord(this->shape.size(), 0);
             int x = 0;
@@ -358,8 +367,19 @@ class Tensor {
         return s;
     }
 
+    static size_t storage_extent(const TensorImp &t) {
+        if (t.length == 0) {
+            return t.offset;
+        }
+        size_t last = t.offset;
+        for (int d = 0; d < t.shape.size(); ++d) {
+            last += (t.shape[d] - 1) * t.strides[d];
+        }
+        return last + 1;
+    }
+
     std::vector<float> max_data(const int axis = -1) const {
-        if (axis < -1 || axis >= this->imp->shape.size()) {
+        if (axis < -1 || axis >= static_cast<int>(this->imp->shape.size())) {
             throw std::invalid_argument("Invalid axis for max()");
         }
 
@@ -371,7 +391,8 @@ class Tensor {
             }
 
             return std::vector<float>{xm};
-        } else if (axis == -1) {
+        }
+        else if (axis == -1) {
             float xm = ninf;
             std::vector<size_t> coord(this->imp->shape.size(), 0);
             size_t ti = this->imp->offset;
@@ -394,7 +415,8 @@ class Tensor {
             }
 
             return std::vector<float>{xm};
-        } else {
+        }
+        else {
             std::vector<float> outdata(this->imp->length /
                                        this->imp->shape[axis]);
             std::vector<size_t> coord(this->imp->shape.size(), 0);
@@ -1265,15 +1287,24 @@ class Tensor {
 
     void backward_reshape(std::shared_ptr<TensorImp> n) {
         auto &p = n->parents[0];
-
-        if (!n->is_contiguous()) {
-            throw std::runtime_error(
-                "backward_reshape requires contiguous Tensors");
-        }
+        std::vector<size_t> coord(p->shape.size(), 0);
+        size_t pi = p->offset;
 
         for (size_t i = 0; i < n->length; ++i) {
-            p->grad_storage->data[p->offset + i] +=
-                n->grad_storage->data[n->offset + i];
+            p->grad_storage->data[pi] += n->grad_storage->data[n->offset + i];
+
+            for (int d = static_cast<int>(p->shape.size()) - 1; d >= 0; --d) {
+                ++coord[d];
+
+                pi += p->strides[d];
+
+                if (coord[d] < p->shape[d])
+                    break;
+
+                coord[d] = 0;
+
+                pi -= p->shape[d] * p->strides[d];
+            }
         }
     }
 
@@ -1332,12 +1363,14 @@ class Tensor {
                 if (sp == 1 && sn == 1) {
                     for (size_t j = 0; j < n_in; ++j)
                         pg[j] += ng[j];
-                } else if (sp == 0) {
+                }
+                else if (sp == 0) {
                     float t = 0;
                     for (size_t j = 0; j < n_in; ++j)
                         t += ng[j * sn];
                     *pg += t;
-                } else {
+                }
+                else {
                     for (size_t j = 0; j < n_in; ++j)
                         pg[j * sp] += ng[j * sn];
                 }
@@ -1356,7 +1389,8 @@ class Tensor {
                           if (G2)
                               acc(G2 + p2i, cnt, s2, NG + ni, sn);
                       });
-        } else {
+        }
+        else {
             auto &p = n->parents[0];
 
             std::vector<size_t> coord(p->shape.size(), 0);
@@ -1436,7 +1470,8 @@ class Tensor {
                     ni -= n->shape[d] * n->strides[d];
                 }
             }
-        } else {
+        }
+        else {
             auto &p = n->parents[0];
 
             std::vector<size_t> coord(p->shape.size(), 0);
@@ -1519,7 +1554,8 @@ class Tensor {
                     ni -= n->shape[d] * n->strides[d];
                 }
             }
-        } else {
+        }
+        else {
             auto &p = n->parents[0];
 
             std::vector<size_t> coord(p->shape.size(), 0);
@@ -1605,7 +1641,8 @@ class Tensor {
                     ni -= n->shape[d] * n->strides[d];
                 }
             }
-        } else {
+        }
+        else {
             auto &p = n->parents[0];
 
             std::vector<size_t> coord(p->shape.size(), 0);
@@ -1659,6 +1696,41 @@ class Tensor {
 
                 pi -= p->shape[d] * p->strides[d];
                 ni -= n->shape[d] * n->strides[d];
+            }
+        }
+    }
+
+    void backward_max(std::shared_ptr<TensorImp> n) {
+        auto &p = n->parents[0];
+        const int axis = n->op_axis;
+
+        if (axis == -1) {
+            p->grad_storage->data[n->maxmd->argmax[0]] +=
+                n->grad_storage->data[n->offset];
+        }
+        else {
+            std::vector<size_t> coord(n->shape.size(), 0);
+            size_t ni = n->offset;
+
+            for (size_t i = 0; i < n->length; ++i) {
+                size_t pi = p->offset + p->strides[axis] * n->maxmd->argmax[i];
+                for (int j = 0; j < n->shape.size(); ++j) {
+                    pi += coord[j] * p->strides[j < axis ? j : (j + 1)];
+                }
+                p->grad_storage->data[pi] += n->grad_storage->data[ni];
+
+                for (int d = n->shape.size() - 1; d >= 0; --d) {
+                    ++coord[d];
+
+                    ni += n->strides[d];
+
+                    if (coord[d] < n->shape[d])
+                        break;
+
+                    coord[d] = 0;
+
+                    ni -= n->strides[d] * n->shape[d];
+                }
             }
         }
     }
@@ -1823,7 +1895,8 @@ class Tensor {
                         ni -= n->shape[d] * n->strides[d];
                     }
                 }
-            } else if (z && n->shape[n->shape.size() - 2] == 128 &&
+            }
+            else if (z && n->shape[n->shape.size() - 2] == 128 &&
                        n->shape[n->shape.size() - 1] == 128 &&
                        p2->shape[p2->shape.size() - 2] == 256 &&
                        p2->shape[p2->shape.size() - 1] == 128) {
@@ -1855,7 +1928,8 @@ class Tensor {
                         ni -= n->shape[d] * n->strides[d];
                     }
                 }
-            } else if (z && n->shape[n->shape.size() - 2] == 128 &&
+            }
+            else if (z && n->shape[n->shape.size() - 2] == 128 &&
                        n->shape[n->shape.size() - 1] == 10 &&
                        p2->shape[p2->shape.size() - 2] == 128 &&
                        p2->shape[p2->shape.size() - 1] == 10) {
@@ -1887,7 +1961,8 @@ class Tensor {
                         ni -= n->shape[d] * n->strides[d];
                     }
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(n->shape.size(), 0);
                 size_t p1i = p1->offset, p2i = p2->offset, ni = n->offset;
 
@@ -1965,7 +2040,8 @@ class Tensor {
                         ni -= n->shape[d] * n->strides[d];
                     }
                 }
-            } else if (z && p1->shape[p1->shape.size() - 2] == 128 &&
+            }
+            else if (z && p1->shape[p1->shape.size() - 2] == 128 &&
                        p1->shape[p1->shape.size() - 1] == 256 &&
                        n->shape[n->shape.size() - 2] == 128 &&
                        n->shape[n->shape.size() - 1] == 128) {
@@ -1997,7 +2073,8 @@ class Tensor {
                         ni -= n->shape[d] * n->strides[d];
                     }
                 }
-            } else if (z && p1->shape[p1->shape.size() - 2] == 128 &&
+            }
+            else if (z && p1->shape[p1->shape.size() - 2] == 128 &&
                        p1->shape[p1->shape.size() - 1] == 128 &&
                        n->shape[n->shape.size() - 2] == 128 &&
                        n->shape[n->shape.size() - 1] == 10) {
@@ -2029,7 +2106,8 @@ class Tensor {
                         ni -= n->shape[d] * n->strides[d];
                     }
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(n->shape.size(), 0);
                 size_t p1i = p1->offset, p2i = p2->offset, ni = n->offset;
 
@@ -2163,7 +2241,8 @@ class Tensor {
                         pi -= p->shape[d] * p->strides[d];
                     }
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(p->shape.size(), 0);
                 size_t axis = n->op_axis;
 
@@ -2227,7 +2306,8 @@ class Tensor {
                         pi -= p->shape[d] * p->strides[d];
                     }
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(p->shape.size(), 0);
                 size_t axis = n->op_axis;
 
@@ -2294,7 +2374,8 @@ class Tensor {
                         pi -= p->shape[d] * p->strides[d];
                     }
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(p->shape.size(), 0);
                 size_t axis = n->op_axis;
                 std::vector<float> &m = *(n->bufferf);
@@ -2379,7 +2460,8 @@ class Tensor {
                 const size_t len = p->length;
                 for (size_t i = 0; i < len; ++i)
                     pg[i] += pd[i] >= 0.0f ? ng[i] : 0.0f;
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(n->shape.size(), 0);
                 size_t ni = n->offset;
                 size_t pi = p->offset;
@@ -2418,7 +2500,8 @@ class Tensor {
                 const size_t len = p->length;
                 for (size_t i = 0; i < len; ++i)
                     pg[i] += ng[i] * (pd[i] >= 0.0f ? 1.0f : alpha);
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(n->shape.size(), 0);
                 size_t ni = n->offset;
                 size_t pi = p->offset;
@@ -2460,7 +2543,8 @@ class Tensor {
                          x * std::sqrt(2.0f / std::numbers::pi) *
                              (1 + 0.134145 * x * x) * (1 - z * z));
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(n->shape.size(), 0);
                 size_t ni = n->offset;
                 size_t pi = p->offset;
@@ -2672,7 +2756,8 @@ class Tensor {
                         tai -= p->shape[d] * t->strides[d];
                     }
                 }
-            } else {
+            }
+            else {
                 std::vector<float> exps(p->shape[n->op_axis]);
                 float x;
                 std::vector<size_t> coord(p->shape.size(), 0);
@@ -2837,7 +2922,8 @@ class Tensor {
     std::vector<float> get_grads() const {
         if (this->imp->requires_grad)
             return gather_logical(this->imp->grad_storage->data);
-        else
+       
+            else
             throw std::invalid_argument("This Tensor does not have gradients");
     }
 
@@ -2846,7 +2932,15 @@ class Tensor {
     size_t get_length() { return this->imp->length; }
 
     void set_item(size_t index, float value) {
-        this->imp->storage->data[index] = value;
+        if (index >= imp->length)
+            throw std::out_of_range("set_item index out of range");
+
+        size_t pos = imp->offset;
+        for (int d = static_cast<int>(imp->shape.size()) - 1; d >= 0; --d) {
+            pos += (index % imp->shape[d]) * imp->strides[d];
+            index /= imp->shape[d];
+        }
+        imp->storage->data[pos] = value;
     }
 
     void set_data(const std::vector<float> &values) {
@@ -2938,15 +3032,28 @@ class Tensor {
     }
 
     Tensor reshape(const std::vector<size_t> &new_shape) const {
+        if (this->is_contiguous()) {
+            return this->view(new_shape);
+        }
+
+        Tensor out(new_shape, this->gather_logical(this->imp->storage->data),
+                   this->imp->requires_grad);
+        if (out.imp->requires_grad) {
+            out.imp->op_type = Operation::RESHAPE;
+            out.imp->parents = {this->imp};
+        }
+        return out;
+    }
+
+    Tensor view(const std::vector<size_t> &new_shape) const {
         size_t new_length = 1;
         for (auto x : new_shape)
             new_length *= x;
         if (new_length != imp->length) {
-            throw std::invalid_argument("Invalid reshape dimensions");
+            throw std::invalid_argument("Invalid view dimensions");
         }
         if (!this->is_contiguous()) {
-            throw std::invalid_argument(
-                "Tensor must be contiguous for reshape");
+            throw std::invalid_argument("Tensor must be contiguous for view()");
         }
 
         Tensor out = clone_metadata();
@@ -2964,20 +3071,8 @@ class Tensor {
 
         if (out.imp->requires_grad) {
             out.imp->grad_storage =
-                std::make_shared<Storage>(out.imp->length, 0.0f);
+                std::make_shared<Storage>(storage_extent(*(out.imp)), 0.0f);
         }
-
-        return out;
-    }
-
-    Tensor view(const std::vector<size_t> &new_shape,
-                const std::vector<size_t> &new_strides,
-                size_t new_offset) const {
-        Tensor out = clone_metadata();
-
-        out.imp->shape = new_shape;
-        out.imp->strides = new_strides;
-        out.imp->offset = new_offset;
 
         return out;
     }
@@ -3015,7 +3110,7 @@ class Tensor {
 
         if (out.imp->requires_grad) {
             out.imp->grad_storage =
-                std::make_shared<Storage>(out.imp->length, 0);
+                std::make_shared<Storage>(storage_extent(*(out.imp)), 0);
         }
 
         return out;
@@ -3057,7 +3152,7 @@ class Tensor {
         if (out.imp->requires_grad) {
             out.imp->op_type = Operation::SLICE;
             out.imp->grad_storage =
-                std::make_shared<Storage>(this->imp->length, 0.0f);
+                std::make_shared<Storage>(storage_extent(*(out.imp)), 0.0f);
             out.imp->parents = {this->imp};
         }
 
@@ -3077,28 +3172,42 @@ class Tensor {
     }
 
     Tensor max(const int axis = -1) const {
-        if (axis < -1 || axis >= this->imp->shape.size()) {
+        if (axis < -1 || axis >= static_cast<int>(this->imp->shape.size())) {
             throw std::invalid_argument("Invalid axis for max()");
         }
 
         if (axis == -1 && this->is_contiguous()) {
             float xm = ninf;
+            size_t mi = this->imp->offset;
             for (size_t i = 0; i < this->imp->length; ++i) {
-                if (this->imp->storage->data[this->imp->offset + i] > xm)
+                if (this->imp->storage->data[this->imp->offset + i] > xm) {
                     xm = this->imp->storage->data[this->imp->offset + i];
+                    mi = this->imp->offset + i;
+                }
             }
 
             Tensor out(std::vector<size_t>{1}, std::vector<float>{xm},
                        this->imp->requires_grad);
 
+            if (out.imp->requires_grad) {
+                out.imp->maxmd->argmax.resize(1, mi);
+                out.imp->op_type = Operation::MAX;
+                out.imp->parents = {this->imp};
+                out.imp->op_axis = axis;
+            }
+
             return out;
-        } else if (axis == -1) {
+        }
+        else if (axis == -1) {
             float xm = ninf;
             std::vector<size_t> coord(this->imp->shape.size(), 0);
             size_t ti = this->imp->offset;
+            size_t mi = this->imp->offset;
             for (size_t n = 0; n < this->imp->length; ++n) {
-                if (this->imp->storage->data[ti] > xm)
+                if (this->imp->storage->data[ti] > xm) {
                     xm = this->imp->storage->data[ti];
+                    mi = ti;
+                }
 
                 for (int d = this->imp->shape.size() - 1; d >= 0; --d) {
                     ++coord[d];
@@ -3117,16 +3226,27 @@ class Tensor {
             Tensor out(std::vector<size_t>{1}, std::vector<float>{xm},
                        this->imp->requires_grad);
 
+            if (out.imp->requires_grad) {
+                out.imp->maxmd->argmax.resize(1, mi);
+                out.imp->op_type = Operation::MAX;
+                out.imp->parents = {this->imp};
+                out.imp->op_axis = axis;
+            }
+
             return out;
-        } else {
+        }
+        else {
             std::vector<float> outdata(this->imp->length /
                                        this->imp->shape[axis]);
+            std::vector<size_t> maxmd(this->imp->length /
+                                      this->imp->shape[axis]);
             std::vector<size_t> coord(this->imp->shape.size(), 0);
             int x = 0;
 
             while (true) {
                 size_t index = this->imp->offset;
                 float xm = ninf;
+                size_t mi = 0;
 
                 for (int d = 0; d < this->imp->shape.size(); ++d) {
                     index += coord[d] * this->imp->strides[d];
@@ -3135,11 +3255,13 @@ class Tensor {
                 for (size_t i = 0; i < this->imp->shape[axis]; ++i) {
                     if (this->imp->storage->data[index] > xm) {
                         xm = this->imp->storage->data[index];
+                        mi = i;
                     }
                     index += this->imp->strides[axis];
                 }
 
                 outdata[x] = xm;
+                maxmd[x] = mi;
 
                 bool completed = true;
 
@@ -3167,18 +3289,26 @@ class Tensor {
             for (int n = 0; n < this->imp->shape.size(); ++n) {
                 if (n < axis)
                     shape[n] = this->imp->shape[n];
-                else if (n > axis)
+               
+                    else if (n > axis)
                     shape[n - 1] = this->imp->shape[n];
             }
 
             Tensor out(shape, outdata, this->imp->requires_grad);
+
+            if (out.imp->requires_grad) {
+                out.imp->maxmd->argmax = maxmd;
+                out.imp->op_type = Operation::MAX;
+                out.imp->parents = {this->imp};
+                out.imp->op_axis = axis;
+            }
 
             return out;
         }
     }
 
     Tensor argmax(const int axis = -1) const {
-        if (axis < -1 || axis >= this->imp->shape.size()) {
+        if (axis < -1 || axis >= static_cast<int>(this->imp->shape.size())) {
             throw std::invalid_argument("Invalid axis for argmax()");
         }
 
@@ -3193,10 +3323,11 @@ class Tensor {
             }
 
             Tensor out(std::vector<size_t>{1}, std::vector<float>{(float)mi},
-                       this->imp->requires_grad);
+                       false);
 
             return out;
-        } else if (axis == -1) {
+        }
+        else if (axis == -1) {
             float xm = ninf;
             size_t mi = 0;
             std::vector<size_t> coord(this->imp->shape.size(), 0);
@@ -3204,7 +3335,7 @@ class Tensor {
             for (size_t n = 0; n < this->imp->length; ++n) {
                 if (this->imp->storage->data[ti] > xm) {
                     xm = this->imp->storage->data[ti];
-                    mi = ti;
+                    mi = n;
                 }
 
                 for (int d = this->imp->shape.size() - 1; d >= 0; --d) {
@@ -3222,10 +3353,11 @@ class Tensor {
             }
 
             Tensor out(std::vector<size_t>{1}, std::vector<float>{(float)mi},
-                       this->imp->requires_grad);
+                       false);
 
             return out;
-        } else {
+        }
+        else {
             std::vector<float> outdata(this->imp->length /
                                        this->imp->shape[axis]);
             std::vector<size_t> coord(this->imp->shape.size(), 0);
@@ -3276,11 +3408,12 @@ class Tensor {
             for (int n = 0; n < this->imp->shape.size(); ++n) {
                 if (n < axis)
                     shape[n] = this->imp->shape[n];
-                else if (n > axis)
+               
+                    else if (n > axis)
                     shape[n - 1] = this->imp->shape[n];
             }
 
-            Tensor out(shape, outdata, this->imp->requires_grad);
+            Tensor out(shape, outdata, false);
 
             return out;
         }
@@ -3350,15 +3483,18 @@ class Tensor {
                           if (so == 1 && sa == 1 && sb == 1) {
                               for (size_t j = 0; j < n; ++j)
                                   o[j] = a[j] + b[j];
-                          } else if (so == 1 && sa == 1 && sb == 0) {
+                          }
+                          else if (so == 1 && sa == 1 && sb == 0) {
                               const float bv = *b;
                               for (size_t j = 0; j < n; ++j)
                                   o[j] = a[j] + bv;
-                          } else if (so == 1 && sa == 0 && sb == 1) {
+                          }
+                          else if (so == 1 && sa == 0 && sb == 1) {
                               const float av = *a;
                               for (size_t j = 0; j < n; ++j)
                                   o[j] = av + b[j];
-                          } else {
+                          }
+                          else {
                               for (size_t j = 0; j < n; ++j)
                                   o[j * so] = a[j * sa] + b[j * sb];
                           }
@@ -3812,7 +3948,8 @@ class Tensor {
                     this->imp->storage->data.data(),
                     other.imp->storage->data.data(),
                     out.imp->storage->data.data(), ti, oi, outi);
-            } else if (x &&
+            }
+            else if (x &&
                        this->imp->shape[this->imp->shape.size() - 2] == 128 &&
                        this->imp->shape[this->imp->shape.size() - 1] == 256 &&
                        other.imp->shape[other.imp->shape.size() - 2] == 256 &&
@@ -3821,7 +3958,8 @@ class Tensor {
                     this->imp->storage->data.data(),
                     other.imp->storage->data.data(),
                     out.imp->storage->data.data(), ti, oi, outi);
-            } else if (x &&
+            }
+            else if (x &&
                        this->imp->shape[this->imp->shape.size() - 2] == 128 &&
                        this->imp->shape[this->imp->shape.size() - 1] == 128 &&
                        other.imp->shape[other.imp->shape.size() - 2] == 128 &&
@@ -3830,7 +3968,8 @@ class Tensor {
                     this->imp->storage->data.data(),
                     other.imp->storage->data.data(),
                     out.imp->storage->data.data(), ti, oi, outi);
-            } else if (x) {
+            }
+            else if (x) {
                 matmul_kernel_add_offset(
                     this->imp->storage->data.data(),
                     other.imp->storage->data.data(),
@@ -3839,7 +3978,8 @@ class Tensor {
                     this->imp->shape[this->imp->shape.size() - 1],
                     other.imp->shape[this->imp->shape.size() - 2],
                     other.imp->shape[this->imp->shape.size() - 1]);
-            } else {
+            }
+            else {
                 matmul_kernel_strided(
                     this->imp->storage->data.data(),
                     other.imp->storage->data.data(),
@@ -3883,8 +4023,30 @@ class Tensor {
         return out;
     }
 
+    bool is_compact() const {
+        return this->imp->offset == 0 && this->is_contiguous();
+    }
+
+    // Offset-0 contiguous copy of a view that still carries gradients.
+    Tensor compact() const {
+        if (this->is_compact())
+            return *this;
+        Tensor out(this->imp->shape,
+                   this->gather_logical(this->imp->storage->data),
+                   this->imp->requires_grad);
+        if (out.imp->requires_grad) {
+            out.imp->op_type = Operation::RESHAPE;
+            out.imp->parents = {this->imp};
+        }
+        return out;
+    }
+
     Tensor conv2d(const Tensor &weights, const Tensor &biases,
                   const size_t stride, const size_t padding) const {
+        if (!this->is_compact() || !weights.is_compact() ||
+            !biases.is_compact())
+            return this->compact().conv2d(weights.compact(), biases.compact(),
+                                          stride, padding);
         if (stride == 0) {
             throw std::invalid_argument("Stride must be positive");
         }
@@ -3954,6 +4116,8 @@ class Tensor {
 
     Tensor maxpool2d(const size_t kernel_size, const size_t stride,
                      const size_t padding) const {
+        if (!this->is_compact())
+            return this->compact().maxpool2d(kernel_size, stride, padding);
         if (stride == 0) {
             throw std::invalid_argument("Stride must be positive");
         }
@@ -4063,7 +4227,8 @@ class Tensor {
             }
 
             return out;
-        } else {
+        }
+        else {
             std::vector<size_t> os = this->imp->shape;
             os[axis] = 1;
 
@@ -4156,7 +4321,8 @@ class Tensor {
             }
 
             return out;
-        } else {
+        }
+        else {
             std::vector<size_t> os = this->imp->shape;
             os[axis] = 1;
 
@@ -4251,7 +4417,8 @@ class Tensor {
             }
 
             return out;
-        } else {
+        }
+        else {
             std::vector<size_t> os = this->imp->shape;
             os[axis] = 1;
 
@@ -4317,7 +4484,8 @@ class Tensor {
 
     Tensor relu() const {
         ProfScope ps_("fwd:relu");
-        Tensor out(this->imp->shape, this->imp->storage->data,
+        Tensor out(this->imp->shape,
+                   this->gather_logical(this->imp->storage->data),
                    this->imp->requires_grad);
 
         {
@@ -4339,7 +4507,8 @@ class Tensor {
 
     Tensor leaky_relu(float alpha = 0.01) const {
         ProfScope ps_("fwd:leaky_relu");
-        Tensor out(this->imp->shape, this->imp->storage->data,
+        Tensor out(this->imp->shape,
+                   this->gather_logical(this->imp->storage->data),
                    this->imp->requires_grad);
 
         {
@@ -4361,7 +4530,8 @@ class Tensor {
     }
 
     Tensor gelu() const {
-        Tensor out(this->imp->shape, this->imp->storage->data,
+        Tensor out(this->imp->shape,
+                   this->gather_logical(this->imp->storage->data),
                    this->imp->requires_grad);
 
         for (auto &x : out.imp->storage->data) {
@@ -4381,7 +4551,7 @@ class Tensor {
     Tensor sigmoid() const {
         std::vector<float> outdata(this->imp->length);
         std::vector<size_t> coord(this->imp->shape.size(), 0);
-        size_t i = 0;
+        size_t i = this->imp->offset;
 
         for (size_t n = 0; n < this->imp->length; ++n) {
             float x = this->imp->storage->data[i];
@@ -4542,7 +4712,8 @@ class Tensor {
             }
 
             return out;
-        } else {
+        }
+        else {
             throw std::invalid_argument("Weights must be two dimensional");
         }
     }
@@ -4559,7 +4730,8 @@ class Tensor {
                     tokens.imp->storage->data[tokens.imp->offset + i]);
             }
             return embedding(data, weights);
-        } else if (tokens.imp->shape.size() == 2) {
+        }
+        else if (tokens.imp->shape.size() == 2) {
             Tensor out({tokens.imp->shape[0], tokens.imp->shape[1],
                         weights.imp->shape[1]},
                        weights.imp->requires_grad);
@@ -4597,7 +4769,8 @@ class Tensor {
             }
 
             return out;
-        } else {
+        }
+        else {
             throw std::invalid_argument("Invalid dimensions of tokens");
         }
     }
@@ -4687,7 +4860,7 @@ class Tensor {
         if (this->imp->shape != target.imp->shape) {
             throw std::runtime_error("target must be of the same shape");
         }
-        if (axis < -1 || axis >= this->imp->shape.size()) {
+        if (axis < -1 || axis >= static_cast<int>(this->imp->shape.size())) {
             throw std::invalid_argument("Invalid axis");
         }
 
@@ -4728,11 +4901,12 @@ class Tensor {
                 throw std::invalid_argument("Invalid reduction type");
             }
             }
-        } else if (axis == -1) {
+        }
+        else if (axis == -1) {
             std::vector<float> outdata(1);
             float m = this->max(-1).imp->storage->data[0];
             float cs = 0;
-            float ti = this->imp->offset, tai = target.imp->offset;
+            size_t ti = this->imp->offset, tai = target.imp->offset;
             std::vector<size_t> coord(this->imp->shape.size(), 0);
             for (size_t n = 0; n < this->imp->length; ++n) {
                 cs += std::exp(this->imp->storage->data[ti] - m);
@@ -4771,7 +4945,7 @@ class Tensor {
                     coord[d] = 0;
 
                     ti -= this->imp->shape[d] * this->imp->strides[d];
-                    tai -= this->imp->shape[d] * this->imp->strides[d];
+                    tai -= this->imp->shape[d] * target.imp->strides[d];
                 }
             }
 
@@ -4797,7 +4971,8 @@ class Tensor {
                 throw std::invalid_argument("Invalid reduction type");
             }
             }
-        } else {
+        }
+        else {
             std::vector<float> outdata(this->imp->length /
                                        this->imp->shape[axis]);
             std::vector<float> m = this->max_data(axis);
@@ -4864,7 +5039,8 @@ class Tensor {
             for (int d = 0; d < this->imp->shape.size(); ++d) {
                 if (d < axis)
                     out_shape[d] = this->imp->shape[d];
-                else if (d > axis)
+               
+                    else if (d > axis)
                     out_shape[d - 1] = this->imp->shape[d];
             }
 
@@ -4966,7 +5142,8 @@ class Tensor {
         for (int d = 0; d < this->imp->shape.size(); ++d) {
             if (d < axis)
                 out_shape[d] = this->imp->shape[d];
-            else if (d > axis)
+           
+                else if (d > axis)
                 out_shape[d - 1] = this->imp->shape[d];
         }
 
@@ -5019,6 +5196,10 @@ class Tensor {
             if (n->requires_grad) {
                 ProfScope ps_(BWD_NAMES[static_cast<int>(n->op_type)]);
                 switch (n->op_type) {
+                case Operation::MAX: {
+                    backward_max(n);
+                    break;
+                }
                 case Operation::ADD: {
                     backward_add(n);
                     break;
@@ -5192,9 +5373,11 @@ class Linear : public Module {
     Tensor forward(const Tensor &other) override {
         if (other.imp->shape.size() == 2) {
             return other.matmul(weights) + biases;
-        } else if (other.imp->shape.size() == 3) {
+        }
+        else if (other.imp->shape.size() == 3) {
             return nn::linear3d(other, *this);
-        } else {
+        }
+        else {
             throw std::invalid_argument("Input must be 2 or 3 dimensional");
         }
     }
@@ -5600,20 +5783,22 @@ class Adam {
     };
 
     std::vector<State> states;
-    std::vector<Tensor *> parameters;
+    std::vector<Tensor> parameters; // copies share data with the originals
     float lr, beta1, beta2, epsilon, max_norm;
     size_t t = 1;
 
   public:
     Adam(std::vector<Tensor *> parameters, float lr = 0.001, float beta1 = 0.9,
          float beta2 = 0.999, float epsilon = 1e-8, float max_norm = 1.0)
-        : parameters(std::move(parameters)), lr(lr), beta1(beta1), beta2(beta2),
-          epsilon(epsilon), max_norm(max_norm) {
-        states.resize(this->parameters.size());
-        for (int i = 0; i < this->parameters.size(); ++i) {
-            states[i] = {
-                std::vector<float>(this->parameters[i]->imp->length, 0.0f),
-                std::vector<float>(this->parameters[i]->imp->length, 0.0f)};
+        : lr(lr), beta1(beta1), beta2(beta2), epsilon(epsilon),
+          max_norm(max_norm) {
+        for (const Tensor *p : parameters) {
+            if (p == nullptr || !p->imp->requires_grad)
+                throw std::invalid_argument(
+                    "Adam parameters must be tensors with requires_grad");
+            this->parameters.push_back(*p);
+            states.push_back({std::vector<float>(p->imp->length, 0.0f),
+                              std::vector<float>(p->imp->length, 0.0f)});
         }
     }
 
@@ -5624,7 +5809,7 @@ class Adam {
         double cs = 0;
 
         for (int k = 0; k < parameters.size(); ++k) {
-            Tensor *p = parameters[k];
+            Tensor *p = &parameters[k];
             if (p->is_contiguous()) {
                 const float *g =
                     p->imp->grad_storage->data.data() + p->imp->offset;
@@ -5658,12 +5843,10 @@ class Adam {
             }
         }
         float gnorm = std::sqrt(cs);
-        const float clip_scale = (gnorm > max_norm)
-                                     ? max_norm / gnorm
-                                     : 1.0f;
+        const float clip_scale = (gnorm > max_norm) ? max_norm / gnorm : 1.0f;
         if (gnorm > max_norm) {
             for (int k = 0; k < parameters.size(); ++k) {
-                Tensor *p = parameters[k];
+                Tensor *p = &parameters[k];
                 if (p->is_contiguous())
                     continue;
                 std::vector<size_t> coord(p->imp->shape.size(), 0);
@@ -5688,7 +5871,7 @@ class Adam {
         }
 
         for (int k = 0; k < parameters.size(); ++k) {
-            Tensor *p = parameters[k];
+            Tensor *p = &parameters[k];
             auto &s = states[k];
             float mh, vh;
 
@@ -5711,7 +5894,8 @@ class Adam {
                     v[i] = vi;
                     w[i] -= lr_c * mi / (eps + std::sqrt(vi * inv_b2c));
                 }
-            } else {
+            }
+            else {
                 std::vector<size_t> coord(p->imp->shape.size(), 0);
                 size_t i = p->imp->offset;
                 size_t j = 0;
@@ -5829,40 +6013,53 @@ class DataLoaderCSV {
                   bool shuffle = true)
         : num_examples(num_examples), example_size(example_size),
           mb_size(mb_size), shuffle(shuffle) {
+        if (mb_size == 0)
+            throw std::invalid_argument("mb_size must be positive");
+
         std::ifstream file(filepath);
-        if (file.is_open()) {
-            x.resize(example_size * num_examples);
-            y.resize(num_examples * 10);
+        if (!file.is_open())
+            throw std::runtime_error("Cannot open " + filepath);
 
-            std::string line;
-            size_t i = 0;
+        x.resize(example_size * num_examples);
+        y.resize(num_examples * 10);
 
-            while (std::getline(file, line)) {
-                const char *p = line.c_str();
-                char *end = nullptr;
+        std::string line;
+        size_t i = 0;
 
-                long label = std::strtol(p, &end, 10);
+        while (std::getline(file, line)) {
+            if (line.empty() || line == "\r")
+                continue;
+            if (i == num_examples)
+                throw std::runtime_error("More rows than num_examples");
 
-                p = end + 1;
+            const char *p = line.c_str();
+            char *end = nullptr;
+            auto field = [&](bool last) {
+                long v = std::strtol(p, &end, 10);
+                const bool ok =
+                    end != p &&
+                    (last ? (*end == '\0' || *end == '\r') : *end == ',');
+                if (!ok)
+                    throw std::runtime_error("Bad CSV row " +
+                                             std::to_string(i + 1));
+                p = last ? end : end + 1;
+                return v;
+            };
 
-                for (size_t j = 0; j < example_size; ++j) {
-                    long px = std::strtol(p, &end, 10);
+            const long label = field(example_size == 0);
+            if (label < 0 || label >= 10)
+                throw std::runtime_error("Label must be 0-9");
 
-                    x[i * example_size + j] = static_cast<float>(px) / 255.0f;
-                    p = end;
+            for (size_t j = 0; j < example_size; ++j)
+                x[i * example_size + j] =
+                    static_cast<float>(field(j + 1 == example_size)) / 255.0f;
 
-                    if (j + 1 < example_size)
-                        ++p;
-                }
-
-                for (size_t k = 0; k < 10; ++k) {
-                    y[i * 10 + k] =
-                        (k == static_cast<size_t>(label)) ? 1.0f : 0.0f;
-                }
-
-                ++i;
-            }
+            y[i * 10 + label] = 1.0f;
+            ++i;
         }
+
+        if (i != num_examples)
+            throw std::runtime_error("Fewer rows than num_examples");
     }
 
     size_t size() const { return num_examples; }
@@ -5935,7 +6132,7 @@ Tensor linear3d(const Tensor &x, Linear &layer) {
     y = y.reshape({b, t, y.imp->length / (b * t)});
     return y;
 }
-}
+} // namespace nn
 
 std::vector<Slice> parse_slices(const py::object &key,
                                 const std::vector<size_t> &shape) {
@@ -5950,7 +6147,8 @@ std::vector<Slice> parse_slices(const py::object &key,
 
     if (py::isinstance<py::tuple>(key)) {
         indices = py::cast<py::tuple>(key);
-    } else {
+    }
+    else {
         indices = py::make_tuple(key);
     }
 
@@ -6034,6 +6232,8 @@ PYBIND11_MODULE(kelpy, t) {
         .def("__matmul__", &Tensor::matmul)
         .def("transpose", &Tensor::transpose, py::arg("a") = 0,
              py::arg("b") = 1)
+        .def("max", &Tensor::max, py::arg("axis") = -1)
+        .def("argmax", &Tensor::argmax, py::arg("axis") = -1)
         .def("backward", &Tensor::backward)
         .def("sum", &Tensor::sum, py::arg("axis") = -1)
         .def("mean", &Tensor::mean, py::arg("axis") = -1)
@@ -6046,25 +6246,25 @@ PYBIND11_MODULE(kelpy, t) {
              py::arg("target"), py::arg("axis") = 1, py::arg("reduction") = 0)
         .def("set_item", &Tensor::set_item, py::arg("index"), py::arg("value"))
         .def("set_data", &Tensor::set_data)
-        .def("argmax", &Tensor::argmax, py::arg("axis") = -1)
         .def("zero_grad", &Tensor::zero_grad)
         .def("conv2d", &Tensor::conv2d, py::arg("weights"), py::arg("biases"),
              py::arg("stride") = 1, py::arg("padding") = 0)
         .def("reshape", &Tensor::reshape, py::arg("shape"))
+        .def("view", &Tensor::view, py::arg("shape"))
         .def("slice", &Tensor::slice, py::arg("slices"))
         .def("flatten", &Tensor::flatten, py::arg("dim"))
         .def("maxpool2d", &Tensor::maxpool2d, py::arg("kernel_size"),
              py::arg("stride") = 1, py::arg("padding") = 0)
         .def("softmax", &Tensor::softmax, py::arg("axis"))
+        .def_static("embedding",
+                    py::overload_cast<const Tensor &, const Tensor &>(
+                        &Tensor::embedding),
+                    py::arg("tokens"), py::arg("weights"))
         .def_static(
             "embedding",
             py::overload_cast<const std::vector<size_t> &, const Tensor &>(
                 &Tensor::embedding),
             py::arg("tokens"), py::arg("weights"))
-        .def_static("embedding",
-                    py::overload_cast<const Tensor &, const Tensor &>(
-                        &Tensor::embedding),
-                    py::arg("tokens"), py::arg("weights"))
         .def_static("causal_attention", &Tensor::causal_attention,
                     py::arg("query"), py::arg("key"), py::arg("value"),
                     py::arg("mask"))
@@ -6140,19 +6340,26 @@ PYBIND11_MODULE(kelpy, t) {
             for (py::handle arg : args) {
                 if (py::isinstance<Linear>(arg)) {
                     seq.add(py::cast<const Linear &>(arg));
-                } else if (py::isinstance<ReLU>(arg)) {
+                }
+                else if (py::isinstance<ReLU>(arg)) {
                     seq.add(py::cast<const ReLU &>(arg));
-                } else if (py::isinstance<LeakyReLU>(arg)) {
+                }
+                else if (py::isinstance<LeakyReLU>(arg)) {
                     seq.add(py::cast<const LeakyReLU &>(arg));
-                } else if (py::isinstance<Sigmoid>(arg)) {
+                }
+                else if (py::isinstance<Sigmoid>(arg)) {
                     seq.add(py::cast<const Sigmoid &>(arg));
-                } else if (py::isinstance<Flatten>(arg)) {
+                }
+                else if (py::isinstance<Flatten>(arg)) {
                     seq.add(py::cast<const Flatten &>(arg));
-                } else if (py::isinstance<Conv2D>(arg)) {
+                }
+                else if (py::isinstance<Conv2D>(arg)) {
                     seq.add(py::cast<const Conv2D &>(arg));
-                } else if (py::isinstance<MaxPool2D>(arg)) {
+                }
+                else if (py::isinstance<MaxPool2D>(arg)) {
                     seq.add(py::cast<const MaxPool2D &>(arg));
-                } else {
+                }
+                else {
                     throw std::invalid_argument("Invalid layer");
                 }
             }
