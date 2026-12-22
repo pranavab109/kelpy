@@ -4,8 +4,7 @@ name: Build Wheels
 on:
   push:
     branches: [main]
-  release:
-    types: [published]
+  workflow_call:
 
 jobs:
   build_wheels:
